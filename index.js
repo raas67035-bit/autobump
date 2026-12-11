@@ -1,9 +1,9 @@
 'use strict';
 
 // ============================================================
-//  DISBOARD AUTO BUMPER - 4 TOKEN / 4 SERVER
+//  DISBOARD AUTO BUMPER - 5 TOKEN / 5 SERVER
 //  - Verifica risposta reale di Disboard dopo ogni bump
-//  - Intervallo 40 min tra ogni account
+//  - Intervallo 30 min tra ogni account
 //  - Delay random 1-10 min dopo ciclo completo
 //  - Retry automatico su errori
 // ============================================================
@@ -16,6 +16,7 @@ const ACCOUNTS = [
     { token: process.env.TOKEN_2, channelId: process.env.CHANNEL_ID_2, label: 'Account 2' },
     { token: process.env.TOKEN_3, channelId: process.env.CHANNEL_ID_3, label: 'Account 3' },
     { token: process.env.TOKEN_4, channelId: process.env.CHANNEL_ID_4, label: 'Account 4' },
+    { token: process.env.TOKEN_5, channelId: process.env.CHANNEL_ID_5, label: 'Account 5' },
 ];
 
 const DISBOARD_ID        = '302050872383242240';
@@ -236,7 +237,7 @@ async function bumpWithRetry(i) {
 // ─── LOOP PRINCIPALE ────────────────────────────────────────
 async function mainLoop() {
     log('INFO', 'SISTEMA', '═══════════════════════════════════════');
-    log('INFO', 'SISTEMA', '   DISBOARD AUTO BUMPER 4x AVVIATO    ');
+    log('INFO', 'SISTEMA', '   DISBOARD AUTO BUMPER 5x AVVIATO    ');
     log('INFO', 'SISTEMA', '   Intervallo tra bump: 30 minuti     ');
     log('INFO', 'SISTEMA', '   Verifica risposta Disboard: ON     ');
     log('INFO', 'SISTEMA', '═══════════════════════════════════════');
