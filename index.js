@@ -4,8 +4,8 @@
 //  DISBOARD AUTO BUMPER - 4 SERVER IN CICLO + 1 EXTRA
 //  - Ciclo principale su 4 account: 30 min, 2h per server
 //  - Account 5 fuori ciclo: intervallo 2h30-2h45
+//  - Delay randomico 0-10 min prima di ogni bump
 //  - Verifica risposta reale di Disboard dopo ogni bump
-//  - Delay random 1-10 min dopo ciclo completo
 //  - Retry automatico su errori
 // ============================================================
 
@@ -26,6 +26,7 @@ const HAS_EXTRA  = ACCOUNTS.length > MAIN_COUNT;
 
 const DISBOARD_ID        = '302050872383242240';
 const INTERVAL_MS        = 30 * 60 * 1000;
+const PRE_MAX_MS         = 10 * 60 * 1000;
 const DELAY_MIN_MS       = 1  * 60 * 1000;
 const DELAY_MAX_MS       = 10 * 60 * 1000;
 const EXTRA_MIN_MS       = 150 * 60 * 1000;
@@ -48,7 +49,8 @@ function randInt(min, max) {
     return Math.floor(Math.random() * (max - min + 1)) + min;
 }
 
-function randomDelay() { return randInt(DELAY_MIN_MS, DELAY_MAX_MS); }
+function preBumpDelay()  { return randInt(0, PRE_MAX_MS); }
+function randomDelay()   { return randInt(DELAY_MIN_MS, DELAY_MAX_MS); }
 function extraInterval() { return randInt(EXTRA_MIN_MS, EXTRA_MAX_MS); }
 
 function sleep(ms) { return new Promise(r => setTimeout(r, ms)); }
@@ -56,6 +58,14 @@ function sleep(ms) { return new Promise(r => setTimeout(r, ms)); }
 function formatTime(ms) {
     const s = Math.floor(ms / 1000);
     return `${Math.floor(s / 3600)}h ${Math.floor((s % 3600) / 60)}m ${s % 60}s`;
+}
+
+async function waitPre(label) {
+    const pre = preBumpDelay();
+    if (pre > 0) {
+        log('WAIT', label, `Delay randomico ${formatTime(pre)} prima del bump`);
+        await sleep(pre);
+    }
 }
 // ───────────────────────────────────────────────────────────
 
@@ -256,9 +266,9 @@ async function mainLoop() {
         log('INFO', 'SISTEMA', `─── CICLO #${cycle} ───`);
 
         for (let i = 0; i < MAIN_COUNT; i++) {
+            await waitPre(ACCOUNTS[i].label);
             await bumpWithRetry(i);
 
-            const isLast  = i === MAIN_COUNT - 1;
             const nextLbl = ACCOUNTS[(i + 1) % MAIN_COUNT].label;
             const nextAt  = new Date(Date.now() + INTERVAL_MS).toLocaleString('it-IT', { timeZone: 'Europe/Rome' });
             log('WAIT', 'SISTEMA', `Prossimo bump (${nextLbl}) tra ${formatTime(INTERVAL_MS)} (alle ${nextAt})`);
@@ -280,6 +290,7 @@ async function extraLoop(i) {
     await sleep(startIn);
 
     while (true) {
+        await waitPre(acc.label);
         await bumpWithRetry(i);
 
         const delay  = extraInterval();
@@ -296,6 +307,7 @@ async function main() {
     log('INFO', 'SISTEMA', '   DISBOARD AUTO BUMPER AVVIATO       ');
     log('INFO', 'SISTEMA', `   Ciclo principale: ${MAIN_COUNT} server       `);
     log('INFO', 'SISTEMA', '   Intervallo ciclo: 30 minuti        ');
+    log('INFO', 'SISTEMA', '   Delay randomico 0-10 min: ON       ');
     log('INFO', 'SISTEMA', '   Verifica risposta Disboard: ON     ');
     if (HAS_EXTRA) log('INFO', 'SISTEMA', '   Account extra fuori ciclo: 2h30+   ');
     log('INFO', 'SISTEMA', '═══════════════════════════════════════');
