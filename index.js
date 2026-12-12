@@ -1,9 +1,10 @@
 'use strict';
 
 // ============================================================
-//  DISBOARD AUTO BUMPER - 5 TOKEN / 5 SERVER
+//  DISBOARD AUTO BUMPER - 4 SERVER IN CICLO + 1 EXTRA
+//  - Ciclo principale su 4 account: 30 min, 2h per server
+//  - Account 5 fuori ciclo: intervallo 2h30-2h45
 //  - Verifica risposta reale di Disboard dopo ogni bump
-//  - Intervallo 30 min tra ogni account
 //  - Delay random 1-10 min dopo ciclo completo
 //  - Retry automatico su errori
 // ============================================================
@@ -19,10 +20,18 @@ const ACCOUNTS = [
     { token: process.env.TOKEN_5, channelId: process.env.CHANNEL_ID_5, label: 'Account 5' },
 ];
 
+// Gli ultimi N account sono extra, fuori dal ciclo principale.
+const MAIN_COUNT = Math.max(1, ACCOUNTS.length - 1);
+const HAS_EXTRA  = ACCOUNTS.length > MAIN_COUNT;
+
 const DISBOARD_ID        = '302050872383242240';
 const INTERVAL_MS        = 30 * 60 * 1000;
 const DELAY_MIN_MS       = 1  * 60 * 1000;
 const DELAY_MAX_MS       = 10 * 60 * 1000;
+const EXTRA_MIN_MS       = 150 * 60 * 1000;
+const EXTRA_MAX_MS       = 165 * 60 * 1000;
+const EXTRA_START_MIN_MS = 60 * 60 * 1000;
+const EXTRA_START_MAX_MS = 120 * 60 * 1000;
 const MAX_RETRIES        = 5;
 const RETRY_DELAY_MS     = 30 * 1000;
 const DISBOARD_WAIT_MS   = 10 * 1000; // attesa risposta Disboard
@@ -35,9 +44,12 @@ function log(level, label, msg) {
     console.log(`[${time}] ${icons[level] || '•'} [${level}] [${label}] ${msg}`);
 }
 
-function randomDelay() {
-    return Math.floor(Math.random() * (DELAY_MAX_MS - DELAY_MIN_MS + 1)) + DELAY_MIN_MS;
+function randInt(min, max) {
+    return Math.floor(Math.random() * (max - min + 1)) + min;
 }
+
+function randomDelay() { return randInt(DELAY_MIN_MS, DELAY_MAX_MS); }
+function extraInterval() { return randInt(EXTRA_MIN_MS, EXTRA_MAX_MS); }
 
 function sleep(ms) { return new Promise(r => setTimeout(r, ms)); }
 
@@ -234,14 +246,8 @@ async function bumpWithRetry(i) {
 }
 // ───────────────────────────────────────────────────────────
 
-// ─── LOOP PRINCIPALE ────────────────────────────────────────
+// ─── CICLO PRINCIPALE (solo i primi MAIN_COUNT) ─────────────
 async function mainLoop() {
-    log('INFO', 'SISTEMA', '═══════════════════════════════════════');
-    log('INFO', 'SISTEMA', '   DISBOARD AUTO BUMPER 5x AVVIATO    ');
-    log('INFO', 'SISTEMA', '   Intervallo tra bump: 30 minuti     ');
-    log('INFO', 'SISTEMA', '   Verifica risposta Disboard: ON     ');
-    log('INFO', 'SISTEMA', '═══════════════════════════════════════');
-
     await sleep(5000);
     let cycle = 0;
 
@@ -249,11 +255,11 @@ async function mainLoop() {
         cycle++;
         log('INFO', 'SISTEMA', `─── CICLO #${cycle} ───`);
 
-        for (let i = 0; i < ACCOUNTS.length; i++) {
+        for (let i = 0; i < MAIN_COUNT; i++) {
             await bumpWithRetry(i);
 
-            const isLast  = i === ACCOUNTS.length - 1;
-            const nextLbl = isLast ? ACCOUNTS[0].label : ACCOUNTS[i+1].label;
+            const isLast  = i === MAIN_COUNT - 1;
+            const nextLbl = ACCOUNTS[(i + 1) % MAIN_COUNT].label;
             const nextAt  = new Date(Date.now() + INTERVAL_MS).toLocaleString('it-IT', { timeZone: 'Europe/Rome' });
             log('WAIT', 'SISTEMA', `Prossimo bump (${nextLbl}) tra ${formatTime(INTERVAL_MS)} (alle ${nextAt})`);
             await sleep(INTERVAL_MS);
@@ -265,7 +271,45 @@ async function mainLoop() {
 }
 // ───────────────────────────────────────────────────────────
 
+// ─── LOOP EXTRA (fuori ciclo) ──────────────────────────────
+async function extraLoop(i) {
+    const acc = ACCOUNTS[i];
+    const startIn = randInt(EXTRA_START_MIN_MS, EXTRA_START_MAX_MS);
+
+    log('INFO', acc.label, `Extra fuori ciclo — primo bump tra ${formatTime(startIn)}`);
+    await sleep(startIn);
+
+    while (true) {
+        await bumpWithRetry(i);
+
+        const delay  = extraInterval();
+        const nextAt = new Date(Date.now() + delay).toLocaleString('it-IT', { timeZone: 'Europe/Rome' });
+        log('WAIT', acc.label, `Prossimo bump extra tra ${formatTime(delay)} (alle ${nextAt})`);
+        await sleep(delay);
+    }
+}
+// ───────────────────────────────────────────────────────────
+
+// ─── AVVIO ─────────────────────────────────────────────────
+async function main() {
+    log('INFO', 'SISTEMA', '═══════════════════════════════════════');
+    log('INFO', 'SISTEMA', '   DISBOARD AUTO BUMPER AVVIATO       ');
+    log('INFO', 'SISTEMA', `   Ciclo principale: ${MAIN_COUNT} server       `);
+    log('INFO', 'SISTEMA', '   Intervallo ciclo: 30 minuti        ');
+    log('INFO', 'SISTEMA', '   Verifica risposta Disboard: ON     ');
+    if (HAS_EXTRA) log('INFO', 'SISTEMA', '   Account extra fuori ciclo: 2h30+   ');
+    log('INFO', 'SISTEMA', '═══════════════════════════════════════');
+
+    await loginAll();
+
+    if (HAS_EXTRA) {
+        extraLoop(ACCOUNTS.length - 1);
+    }
+    await mainLoop();
+}
+// ───────────────────────────────────────────────────────────
+
 process.on('unhandledRejection', e => console.error('❌ Rejection:', e?.message));
 process.on('uncaughtException',  e => console.error('❌ Exception:', e?.message));
 
-(async () => { await loginAll(); await mainLoop(); })();
+main();
