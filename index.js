@@ -10,6 +10,7 @@
 // ============================================================
 
 const { Client } = require('discord.js-selfbot-v13');
+const fs = require('fs');
 
 // ─── CONFIG ────────────────────────────────────────────────
 const ACCOUNTS = [
@@ -27,8 +28,6 @@ const HAS_EXTRA  = ACCOUNTS.length > MAIN_COUNT;
 const DISBOARD_ID        = '302050872383242240';
 const INTERVAL_MS        = 30 * 60 * 1000;
 const PRE_MAX_MS         = 10 * 60 * 1000;
-const DELAY_MIN_MS       = 1  * 60 * 1000;
-const DELAY_MAX_MS       = 10 * 60 * 1000;
 const EXTRA_MIN_MS       = 150 * 60 * 1000;
 const EXTRA_MAX_MS       = 165 * 60 * 1000;
 const EXTRA_START_MIN_MS = 60 * 60 * 1000;
@@ -36,6 +35,7 @@ const EXTRA_START_MAX_MS = 120 * 60 * 1000;
 const MAX_RETRIES        = 5;
 const RETRY_DELAY_MS     = 30 * 1000;
 const DISBOARD_WAIT_MS   = 10 * 1000; // attesa risposta Disboard
+const STATE_FILE         = './bump_state.json';
 // ───────────────────────────────────────────────────────────
 
 // ─── UTILITIES ─────────────────────────────────────────────
@@ -50,7 +50,6 @@ function randInt(min, max) {
 }
 
 function preBumpDelay()  { return randInt(0, PRE_MAX_MS); }
-function randomDelay()   { return randInt(DELAY_MIN_MS, DELAY_MAX_MS); }
 function extraInterval() { return randInt(EXTRA_MIN_MS, EXTRA_MAX_MS); }
 
 function sleep(ms) { return new Promise(r => setTimeout(r, ms)); }
@@ -78,6 +77,23 @@ ACCOUNTS.forEach((acc, i) => {
 
 // ─── STATS ─────────────────────────────────────────────────
 const stats = ACCOUNTS.map(a => ({ label: a.label, bumps: 0, fails: 0 }));
+// Account disabilitati per errore fatale (token scaduto, no permessi, ecc.)
+// Non uccidono più l'intero processo — vengono solo saltati.
+const disabled = ACCOUNTS.map(() => false);
+// ───────────────────────────────────────────────────────────
+
+// ─── STATO PERSISTENTE (resume dopo redeploy) ──────────────
+function loadState() {
+    try {
+        if (fs.existsSync(STATE_FILE)) return JSON.parse(fs.readFileSync(STATE_FILE, 'utf8'));
+    } catch (e) { /* ignore */ }
+    return { cycle: 0, nextIndex: 0, lastBumpAt: null };
+}
+
+function saveState(state) {
+    try { fs.writeFileSync(STATE_FILE, JSON.stringify(state, null, 2)); }
+    catch (e) { log('WARN', 'SISTEMA', `Stato non salvato: ${e.message}`); }
+}
 // ───────────────────────────────────────────────────────────
 
 // ─── CREA CLIENT ───────────────────────────────────────────
@@ -92,17 +108,28 @@ const clients = ACCOUNTS.map(acc => {
 
 // ─── LOGIN ─────────────────────────────────────────────────
 async function loginAll() {
+    let anyConnected = false;
+
     for (let i = 0; i < ACCOUNTS.length; i++) {
         try {
             log('INFO', ACCOUNTS[i].label, 'Login...');
             await clients[i].login(ACCOUNTS[i].token);
             await sleep(3000);
+            anyConnected = true;
         } catch (e) {
-            log('ERROR', ACCOUNTS[i].label, `Login fallito: ${e.message}`);
-            process.exit(1);
+            // Non killa più l'intero processo — disabilita solo questo account
+            log('ERROR', ACCOUNTS[i].label, `Login fallito: ${e.message} — account disabilitato, gli altri continuano.`);
+            disabled[i] = true;
         }
     }
-    log('INFO', 'SISTEMA', '✅ Tutti connessi!');
+
+    if (!anyConnected) {
+        log('ERROR', 'SISTEMA', 'Nessun account è riuscito a connettersi — arresto.');
+        process.exit(1);
+    }
+
+    const connectedCount = ACCOUNTS.length - disabled.filter(Boolean).length;
+    log('INFO', 'SISTEMA', `✅ ${connectedCount}/${ACCOUNTS.length} account connessi!`);
 }
 // ───────────────────────────────────────────────────────────
 
@@ -135,6 +162,25 @@ function waitForDisboardResponse(client, channelId, label) {
             const preview  = (embed?.description || embed?.title || message.content || '').slice(0, 100);
             log('INFO', label, `Disboard: "${preview}"`);
 
+            // ── Cooldown PRIMA (evita falso positivo su "can be bumped") ──
+            const cooldownMatch =
+                fullText.match(/(\d+)\s*minute/) ||
+                fullText.match(/(\d+)\s*minut/)  ||
+                fullText.match(/(\d+)\s*min/);
+
+            if (
+                fullText.includes('wait')     ||
+                fullText.includes('cooldown') ||
+                fullText.includes('aspetta')  ||
+                fullText.includes('please wait') ||
+                cooldownMatch
+            ) {
+                const minutes = cooldownMatch ? parseInt(cooldownMatch[1], 10) : 0;
+                log('WARN', label, `Cooldown attivo${minutes ? ` — ancora ${minutes} minuti` : ''}. Salto questo account.`);
+                resolve({ confirmed: false, cooldown: true, cooldownMinutes: minutes });
+                return;
+            }
+
             // ── Bump riuscito ──
             if (
                 fullText.includes('bump done') ||
@@ -146,26 +192,6 @@ function waitForDisboardResponse(client, channelId, label) {
                 fullText.includes('👍')
             ) {
                 resolve({ confirmed: true, cooldown: false, cooldownMinutes: 0 });
-                return;
-            }
-
-            // ── Cooldown — estrae i minuti esatti ──
-            const cooldownMatch =
-                fullText.match(/(\d+)\s*minute/) ||
-                fullText.match(/(\d+)\s*minut/)  ||
-                fullText.match(/(\d+)\s*min/);
-
-            if (
-                fullText.includes('wait')     ||
-                fullText.includes('cooldown') ||
-                fullText.includes('aspetta')  ||
-                fullText.includes('minute')   ||
-                fullText.includes('minuti')   ||
-                cooldownMatch
-            ) {
-                const minutes = cooldownMatch ? parseInt(cooldownMatch[1], 10) : 0;
-                log('WARN', label, `Cooldown attivo${minutes ? ` — ancora ${minutes} minuti` : ''}. Salto questo account.`);
-                resolve({ confirmed: false, cooldown: true, cooldownMinutes: minutes });
                 return;
             }
 
@@ -209,11 +235,33 @@ async function doBump(i) {
     const responsePromise = waitForDisboardResponse(client, acc.channelId, acc.label);
 
     try {
-        await channel.sendSlash(DISBOARD_ID, 'bump');
+        let bumped = false;
+        let cmdFound = false; // true se il comando è stato TROVATO (anche se poi l'invio fallisce)
+
+        // Metodo 1: application_commands() del canale — più affidabile
+        try {
+            const appCmds = await channel.application_commands();
+            const bumpCmd = appCmds.find(c => c.name === 'bump' && c.application_id === DISBOARD_ID);
+            if (bumpCmd) {
+                cmdFound = true;
+                await bumpCmd();
+                bumped = true;
+            }
+        } catch (_) { /* fallback sotto solo se il comando non era stato trovato */ }
+
+        // Metodo 2: SOLO se il comando non era stato trovato con Metodo 1
+        // (evita doppio invio se bumpCmd() lancia un errore dopo aver già inviato)
+        if (!bumped && !cmdFound) {
+            try { await channel.guild.commands.fetch(); } catch (_) {}
+            await channel.sendSlash(DISBOARD_ID, 'bump');
+        } else if (!bumped && cmdFound) {
+            // Il comando esisteva ma l'invio è fallito — non ritentare con metodo diverso
+            throw new Error('Comando /bump trovato ma invio fallito');
+        }
     } catch (e) {
         const m = e.message || '';
-        log('ERROR', acc.label, `Errore sendSlash: ${m}`);
-        if (m.includes('cooldown') || m.includes('wait'))         { await sleep(5 * 60 * 1000); return { success: false, fatal: false }; }
+        log('ERROR', acc.label, `Errore bump: ${m}`);
+        if (m.includes('cooldown') || m.includes('wait'))         { return { success: false, fatal: false, skip: true }; }
         if (m.includes('Missing Permissions'))                     { return { success: false, fatal: true }; }
         if (m.includes('Unknown Channel'))                         { return { success: false, fatal: true }; }
         if (m.includes('401') || m.includes('Invalid token'))     { log('ERROR', acc.label, 'Token scaduto!'); return { success: false, fatal: true }; }
@@ -241,6 +289,8 @@ async function doBump(i) {
 }
 
 async function bumpWithRetry(i) {
+    if (disabled[i]) return; // account disabilitato per errore fatale precedente
+
     for (let attempt = 1; attempt <= MAX_RETRIES; attempt++) {
         if (attempt > 1) {
             log('WARN', ACCOUNTS[i].label, `Tentativo ${attempt}/${MAX_RETRIES}...`);
@@ -248,8 +298,13 @@ async function bumpWithRetry(i) {
         }
         const { success, fatal, skip } = await doBump(i);
         if (success) return;
-        if (fatal)   { process.exit(1); }
-        if (skip)    { log('WARN', ACCOUNTS[i].label, 'Skip — cooldown attivo, riprovo al prossimo ciclo.'); return; }
+        if (fatal) {
+            // Non killa più l'intero processo — disabilita solo questo account
+            disabled[i] = true;
+            log('ERROR', ACCOUNTS[i].label, '⛔ Account DISABILITATO per errore fatale (token/permessi). Gli altri account continuano normalmente.');
+            return;
+        }
+        if (skip) { log('WARN', ACCOUNTS[i].label, 'Skip — cooldown attivo, riprovo al prossimo ciclo.'); return; }
     }
     stats[i].fails++;
     log('ERROR', ACCOUNTS[i].label, `Bump fallito dopo ${MAX_RETRIES} tentativi.`);
@@ -258,25 +313,47 @@ async function bumpWithRetry(i) {
 
 // ─── CICLO PRINCIPALE (solo i primi MAIN_COUNT) ─────────────
 async function mainLoop() {
-    await sleep(5000);
-    let cycle = 0;
+    // Carica stato — resume dopo redeploy
+    const state = loadState();
+    let { cycle, nextIndex } = state;
+
+    if (state.lastBumpAt !== null) {
+        const elapsed   = Date.now() - state.lastBumpAt;
+        const remaining = INTERVAL_MS - elapsed;
+        if (remaining > 5000) {
+            log('INFO', 'SISTEMA', `♻️  Ripresa dopo redeploy — ciclo #${cycle}, prossimo: ${ACCOUNTS[nextIndex]?.label || 'Account 1'}`);
+            log('WAIT', 'SISTEMA', `Aspetto ${formatTime(remaining)} prima del prossimo bump...`);
+            await sleep(remaining);
+        } else {
+            log('INFO', 'SISTEMA', '♻️  Ripresa dopo redeploy — intervallo già scaduto, bump immediato.');
+        }
+    } else {
+        await sleep(5000);
+    }
 
     while (true) {
-        cycle++;
-        log('INFO', 'SISTEMA', `─── CICLO #${cycle} ───`);
+        if (nextIndex === 0) {
+            cycle++;
+            log('INFO', 'SISTEMA', `─── CICLO #${cycle} ───`);
+        }
 
-        for (let i = 0; i < MAIN_COUNT; i++) {
+        for (let i = nextIndex; i < MAIN_COUNT; i++) {
             await waitPre(ACCOUNTS[i].label);
             await bumpWithRetry(i);
 
-            const nextLbl = ACCOUNTS[(i + 1) % MAIN_COUNT].label;
+            const nextIdx = (i + 1) % MAIN_COUNT;
+            saveState({ cycle, nextIndex: nextIdx, lastBumpAt: Date.now() });
+
+            const nextLbl = ACCOUNTS[nextIdx].label;
             const nextAt  = new Date(Date.now() + INTERVAL_MS).toLocaleString('it-IT', { timeZone: 'Europe/Rome' });
             log('WAIT', 'SISTEMA', `Prossimo bump (${nextLbl}) tra ${formatTime(INTERVAL_MS)} (alle ${nextAt})`);
             await sleep(INTERVAL_MS);
         }
 
+        nextIndex = 0;
+
         log('INFO', 'SISTEMA', '─── STATS ───');
-        stats.forEach(s => log('INFO', s.label, `✅ ${s.bumps} bumps | ❌ ${s.fails} falliti`));
+        stats.forEach((s, idx) => log('INFO', s.label, `✅ ${s.bumps} bumps | ❌ ${s.fails} falliti${disabled[idx] ? ' | ⛔ DISABILITATO' : ''}`));
     }
 }
 // ───────────────────────────────────────────────────────────
