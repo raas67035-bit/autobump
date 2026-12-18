@@ -134,163 +134,149 @@ async function loginAll() {
 // ───────────────────────────────────────────────────────────
 
 // ─── ASPETTA RISPOSTA DISBOARD ──────────────────────────────
+async function caricaComandiDisboard(channel) {
+    const client = channel.client;
+    if (!channel.guild) throw new Error('Il canale non appartiene a un server.');
+
+    async function caricaIndice(richiesta) {
+        for (let tentativo = 0; tentativo < 4; tentativo++) {
+            const data = await richiesta();
+            if (data && Array.isArray(data.application_commands)) {
+                return {
+                    application_commands: data.application_commands,
+                    applications: Array.isArray(data.applications) ? data.applications : [],
+                };
+            }
+            if (tentativo < 3) await sleep(5000);
+        }
+        throw new Error('Indice dei comandi non disponibile dopo 4 tentativi.');
+    }
+
+    const risultati = await Promise.allSettled([
+        caricaIndice(() => client.api.guilds[channel.guild.id]['application-command-index'].get()),
+        caricaIndice(() => client.api.users['@me']['application-command-index'].get()),
+    ]);
+    const indici = risultati.filter(r => r.status === 'fulfilled').map(r => r.value);
+    if (!indici.length) {
+        const e = risultati[0].reason;
+        throw new Error(`Ricerca comandi fallita (HTTP ${e?.httpStatus ?? 'sconosciuto'}, codice ${e?.code ?? 'sconosciuto'}).`);
+    }
+
+    const commands = indici.flatMap(i => i.application_commands);
+    const applications = indici.flatMap(i => i.applications);
+    let app = applications.find(a => a.id === DISBOARD_ID || a.bot_id === DISBOARD_ID);
+    let comando = commands.find(c => [c.name, c.name_default].includes('bump') &&
+        (c.application_id === DISBOARD_ID || (app && c.application_id === app.id)));
+
+    // Alcuni indici riportano il comando ma non l'applicazione associata.
+    if (!app && comando && comando.application_id === DISBOARD_ID) {
+        app = { id: DISBOARD_ID, bot_id: DISBOARD_ID };
+        applications.push(app);
+    }
+    if (!app || !comando) {
+        throw new Error('Disboard o /bump non presenti nell’indice dei comandi del server.');
+    }
+    return { applications, application_commands: commands };
+}
+
 function waitForDisboardResponse(client, channelId, label) {
-    return new Promise(resolve => {
-        const timeout = setTimeout(() => {
-            client.removeListener('messageCreate', handler);
-            log('WARN', label, 'Nessuna risposta da Disboard in 10 secondi — assumo riuscito.');
-            resolve({ confirmed: true, cooldown: false, cooldownMinutes: 0 });
+    let timer;
+    let handler;
+    const cancel = () => {
+        clearTimeout(timer);
+        if (handler) client.removeListener('messageCreate', handler);
+    };
+    const promise = new Promise(resolve => {
+        timer = setTimeout(() => {
+            cancel();
+            log('WARN', label, 'Nessuna risposta da Disboard: risultato non confermato.');
+            resolve({ confirmed: false, cooldown: false });
         }, DISBOARD_WAIT_MS);
 
-        function handler(message) {
-            if (message.author.id !== DISBOARD_ID) return;
-            if (message.channel.id !== channelId) return;
-
-            clearTimeout(timeout);
-            client.removeListener('messageCreate', handler);
-
+        handler = message => {
+            if (message.author.id !== DISBOARD_ID || message.channel.id !== channelId) return;
+            const utente = message.interaction?.user?.id ?? message.interactionMetadata?.user?.id;
+            if (utente && utente !== client.user?.id) return;
+            cancel();
             const embed = message.embeds?.[0];
-
-            // Legge testo da tutte le possibili posizioni nell'embed
-            const parts = [
-                message.content || '',
-                embed?.description || '',
-                embed?.title || '',
-                ...(embed?.fields?.map(f => `${f.name} ${f.value}`) || []),
-            ];
-            const fullText = parts.join(' ').toLowerCase();
-            const preview  = (embed?.description || embed?.title || message.content || '').slice(0, 100);
-            log('INFO', label, `Disboard: "${preview}"`);
-
-            // ── Cooldown PRIMA (evita falso positivo su "can be bumped") ──
-            const cooldownMatch =
-                fullText.match(/(\d+)\s*minute/) ||
-                fullText.match(/(\d+)\s*minut/)  ||
-                fullText.match(/(\d+)\s*min/);
-
-            if (
-                fullText.includes('wait')     ||
-                fullText.includes('cooldown') ||
-                fullText.includes('aspetta')  ||
-                fullText.includes('please wait') ||
-                cooldownMatch
-            ) {
-                const minutes = cooldownMatch ? parseInt(cooldownMatch[1], 10) : 0;
-                log('WARN', label, `Cooldown attivo${minutes ? ` — ancora ${minutes} minuti` : ''}. Salto questo account.`);
-                resolve({ confirmed: false, cooldown: true, cooldownMinutes: minutes });
-                return;
+            const testo = [message.content || '', embed?.description || '', embed?.title || '',
+                ...(embed?.fields?.map(f => `${f.name} ${f.value}`) || [])].join(' ').toLowerCase();
+            log('INFO', label, `Disboard: "${(embed?.description || embed?.title || message.content || '').slice(0, 100)}"`);
+            if (/\b(wait|cooldown|aspetta)\b/.test(testo) || /\d+\s*(minute|minut|min)\b/.test(testo)) {
+                resolve({ confirmed: false, cooldown: true });
+            } else if (testo.includes('bump done') || testo.includes('successfully bumped') ||
+                       testo.includes('server bumped') || testo.includes('bump effettuato') ||
+                       testo.includes('👍')) {
+                resolve({ confirmed: true, cooldown: false });
+            } else {
+                log('WARN', label, 'Risposta non riconosciuta: risultato non confermato.');
+                resolve({ confirmed: false, cooldown: false });
             }
-
-            // ── Bump riuscito ──
-            if (
-                fullText.includes('bump done') ||
-                fullText.includes('bumped') ||
-                fullText.includes('bump effettuato') ||
-                fullText.includes('server bumped') ||
-                fullText.includes('successfully bumped') ||
-                fullText.includes('thumbsup') ||
-                fullText.includes('👍')
-            ) {
-                resolve({ confirmed: true, cooldown: false, cooldownMinutes: 0 });
-                return;
-            }
-
-            // ── Disboard down / API error ──
-            if (
-                fullText.includes('down') ||
-                fullText.includes('try again') ||
-                fullText.includes('error') ||
-                fullText.includes('errore')
-            ) {
-                log('WARN', label, 'Disboard API down — salto e riprovo al prossimo ciclo.');
-                resolve({ confirmed: false, cooldown: false, cooldownMinutes: 0 });
-                return;
-            }
-
-            // ── Non riconosciuta ──
-            log('WARN', label, 'Risposta non riconosciuta — assumo riuscito.');
-            resolve({ confirmed: true, cooldown: false, cooldownMinutes: 0 });
-        }
-
+        };
         client.on('messageCreate', handler);
     });
+    return { promise, cancel };
 }
-// ───────────────────────────────────────────────────────────
 
-// ─── BUMP ──────────────────────────────────────────────────
 async function doBump(i) {
     const acc = ACCOUNTS[i], client = clients[i], stat = stats[i];
-
-    // Fetch canale
     let channel = client.channels.cache.get(acc.channelId);
     if (!channel) {
         try { channel = await client.channels.fetch(acc.channelId); }
-        catch (e) { log('ERROR', acc.label, `Fetch canale fallito: ${e.message}`); return { success: false, fatal: false }; }
-    }
-    if (!channel) { log('ERROR', acc.label, 'Canale non trovato!'); return { success: false, fatal: true }; }
-
-    log('BUMP', acc.label, `Eseguo /bump in #${channel.name} (${channel.guild?.name})...`);
-
-    // Avvia listener PRIMA di inviare il comando
-    const responsePromise = waitForDisboardResponse(client, acc.channelId, acc.label);
-
-    try {
-        let bumped = false;
-        let cmdFound = false; // true se il comando è stato TROVATO (anche se poi l'invio fallisce)
-
-        // Metodo 1: application_commands() del canale — più affidabile
-        try {
-            const appCmds = await channel.application_commands();
-            const bumpCmd = appCmds.find(c => c.name === 'bump' && c.application_id === DISBOARD_ID);
-            if (bumpCmd) {
-                cmdFound = true;
-                await bumpCmd();
-                bumped = true;
-            }
-        } catch (_) { /* fallback sotto solo se il comando non era stato trovato */ }
-
-        // Metodo 2: SOLO se il comando non era stato trovato con Metodo 1
-        // (evita doppio invio se bumpCmd() lancia un errore dopo aver già inviato)
-        if (!bumped && !cmdFound) {
-            try { await channel.guild.commands.fetch(); } catch (_) {}
-            await channel.sendSlash(DISBOARD_ID, 'bump');
-        } else if (!bumped && cmdFound) {
-            // Il comando esisteva ma l'invio è fallito — non ritentare con metodo diverso
-            throw new Error('Comando /bump trovato ma invio fallito');
+        catch (e) {
+            log('ERROR', acc.label, `Fetch canale fallito: ${e.message}`);
+            return { success: false, fatal: false };
         }
+    }
+    if (!channel) {
+        log('ERROR', acc.label, 'Canale non trovato!');
+        return { success: false, fatal: true };
+    }
+
+    let indice;
+    try {
+        indice = await caricaComandiDisboard(channel);
     } catch (e) {
-        const m = e.message || '';
-        log('ERROR', acc.label, `Errore bump: ${m}`);
-        if (m.includes('cooldown') || m.includes('wait'))         { return { success: false, fatal: false, skip: true }; }
-        if (m.includes('Missing Permissions'))                     { return { success: false, fatal: true }; }
-        if (m.includes('Unknown Channel'))                         { return { success: false, fatal: true }; }
-        if (m.includes('401') || m.includes('Invalid token'))     { log('ERROR', acc.label, 'Token scaduto!'); return { success: false, fatal: true }; }
+        log('ERROR', acc.label, `Ricerca /bump: ${e.message}`);
         return { success: false, fatal: false };
     }
 
-    // Aspetta conferma reale da Disboard
-    const response = await responsePromise;
+    log('BUMP', acc.label, `Eseguo /bump in #${channel.name} (${channel.guild?.name})...`);
+    const risposta = waitForDisboardResponse(client, acc.channelId, acc.label);
+    const avevaMetodoProprio = Object.hasOwn(channel, 'searchInteraction');
+    const metodoOriginale = channel.searchInteraction;
+    try {
+        // sendSlash usa l'indice già controllato, senza cercarlo una seconda volta.
+        channel.searchInteraction = async () => indice;
+        await channel.sendSlash(DISBOARD_ID, 'bump');
+    } catch (e) {
+        risposta.cancel();
+        log('ERROR', acc.label, `Invio /bump fallito: ${e.message}`);
+        // L'invio potrebbe essere avvenuto: evita un secondo bump immediato.
+        stat.fails++;
+        return { success: false, fatal: false, skip: true };
+    } finally {
+        if (avevaMetodoProprio) channel.searchInteraction = metodoOriginale;
+        else delete channel.searchInteraction;
+    }
 
+    const response = await risposta.promise;
     if (response.cooldown) {
-        // Non bloccare il loop — salta questo account e riprova al prossimo ciclo
+        stat.fails++;
+        log('WARN', acc.label, 'Cooldown attivo.');
+        return { success: false, fatal: false, skip: true };
+    }
+    if (!response.confirmed) {
         stat.fails++;
         return { success: false, fatal: false, skip: true };
     }
-
-    if (!response.confirmed) {
-        // API down o risposta sconosciuta — non contare come bump riuscito
-        log('WARN', acc.label, 'Bump non confermato — non conto come riuscito.');
-        return { success: false, fatal: false };
-    }
-
     stat.bumps++;
     log('OK', acc.label, `Bump #${stat.bumps} confermato! (${new Date().toLocaleString('it-IT')})`);
     return { success: true, fatal: false };
 }
 
 async function bumpWithRetry(i) {
-    if (disabled[i]) return; // account disabilitato per errore fatale precedente
-
+    if (disabled[i]) return;
     for (let attempt = 1; attempt <= MAX_RETRIES; attempt++) {
         if (attempt > 1) {
             log('WARN', ACCOUNTS[i].label, `Tentativo ${attempt}/${MAX_RETRIES}...`);
@@ -299,12 +285,14 @@ async function bumpWithRetry(i) {
         const { success, fatal, skip } = await doBump(i);
         if (success) return;
         if (fatal) {
-            // Non killa più l'intero processo — disabilita solo questo account
             disabled[i] = true;
-            log('ERROR', ACCOUNTS[i].label, '⛔ Account DISABILITATO per errore fatale (token/permessi). Gli altri account continuano normalmente.');
+            log('ERROR', ACCOUNTS[i].label, 'Account disabilitato per errore fatale.');
             return;
         }
-        if (skip) { log('WARN', ACCOUNTS[i].label, 'Skip — cooldown attivo, riprovo al prossimo ciclo.'); return; }
+        if (skip) {
+            log('WARN', ACCOUNTS[i].label, 'Salto questo ciclo.');
+            return;
+        }
     }
     stats[i].fails++;
     log('ERROR', ACCOUNTS[i].label, `Bump fallito dopo ${MAX_RETRIES} tentativi.`);
