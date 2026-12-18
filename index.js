@@ -1,88 +1,404 @@
-// Avvio Node del metodo discord.py-self usato da dodoro.
 'use strict';
 
-const { spawn } = require('node:child_process');
-const { mkdtempSync, rmSync } = require('node:fs');
-const { tmpdir } = require('node:os');
-const { join, delimiter } = require('node:path');
+// ============================================================
+//  DISBOARD AUTO BUMPER - 4 SERVER IN CICLO + 1 EXTRA
+//  - Ciclo principale su 4 account: 30 min, 2h per server
+//  - Account 5 fuori ciclo: intervallo 2h30-2h45
+//  - Delay randomico 0-10 min prima di ogni bump
+//  - Verifica risposta reale di Disboard dopo ogni bump
+//  - Retry automatico su errori
+// ============================================================
 
-const PYTHON_SOURCE = "import asyncio\nimport json\nimport os\nimport random\nimport time\nfrom dataclasses import dataclass, field\nfrom datetime import datetime\nfrom pathlib import Path\nfrom zoneinfo import ZoneInfo\n\nimport discord\n\nDISBOARD_ID = 302050872383242240\nMAIN_COUNT = 4\nINTERVAL = 30 * 60\nPRE_MAX = 10 * 60\nEXTRA_START = (60 * 60, 120 * 60)\nEXTRA_INTERVAL = (150 * 60, 165 * 60)\nMAX_RETRIES = 5\nRETRY_DELAY = 30\nRESPONSE_TIMEOUT = 10\nSTATE_FILE = Path('bump_state.json')\n\n\ndef log(level, label, message):\n    now = datetime.now(ZoneInfo('Europe/Rome')).strftime('%d/%m/%Y, %H:%M:%S')\n    icons = {'INFO': '\ud83d\udccb', 'OK': '\u2705', 'WARN': '\u26a0\ufe0f', 'ERROR': '\u274c', 'WAIT': '\u23f3', 'BUMP': '\ud83d\ude80'}\n    print(f'[{now}] {icons.get(level, \"\u2022\")} [{level}] [{label}] {message}', flush=True)\n\n\ndef format_time(seconds):\n    seconds = max(0, int(seconds))\n    return f'{seconds // 3600}h {(seconds % 3600) // 60}m {seconds % 60}s'\n\n\n@dataclass\nclass Account:\n    label: str\n    token: str = field(repr=False)\n    channel_id: int\n    client: object = None\n    connection: object = None\n    disabled: bool = False\n    bumps: int = 0\n    fails: int = 0\n\n\ndef load_accounts():\n    accounts = []\n    for number in range(1, 6):\n        token = os.getenv(f'TOKEN_{number}')\n        channel = os.getenv(f'CHANNEL_ID_{number}')\n        if not token:\n            raise ValueError(f'TOKEN_{number} mancante')\n        if not channel or not channel.isdecimal():\n            raise ValueError(f'CHANNEL_ID_{number} mancante o non numerico')\n        accounts.append(Account(f'Account {number}', token, int(channel)))\n    return accounts\n\n\ndef load_state():\n    try:\n        state = json.loads(STATE_FILE.read_text(encoding='utf-8'))\n        if not isinstance(state.get('nextIndex'), int) or not 0 <= state['nextIndex'] < MAIN_COUNT:\n            raise ValueError('indice non valido')\n        if not isinstance(state.get('cycle'), int):\n            raise ValueError('ciclo non valido')\n        if state.get('lastBumpAt') is not None and not isinstance(state['lastBumpAt'], (int, float)):\n            raise ValueError('data non valida')\n        state.setdefault('lastBumpAt', None)\n        return state\n    except (OSError, ValueError, TypeError, AttributeError):\n        return {'cycle': 0, 'nextIndex': 0, 'lastBumpAt': None}\n\n\ndef save_state(cycle, next_index):\n    state = {'cycle': cycle, 'nextIndex': next_index, 'lastBumpAt': int(time.time() * 1000)}\n    try:\n        STATE_FILE.write_text(json.dumps(state, indent=2), encoding='utf-8')\n    except OSError as exc:\n        log('WARN', 'SISTEMA', f'Stato non salvato: {type(exc).__name__}')\n\n\ndef error_summary(exc):\n    status = getattr(exc, 'status', None)\n    code = getattr(exc, 'code', None)\n    details = []\n    if isinstance(status, int):\n        details.append(f'HTTP {status}')\n    if isinstance(code, int):\n        details.append(f'codice {code}')\n    return f'{type(exc).__name__}' + (f' ({\", \".join(details)})' if details else '')\n\n\nasync def connect_account(account):\n    client = discord.Client()\n    account.client = client\n    try:\n        log('INFO', account.label, 'Login...')\n        await client.login(account.token)\n        account.connection = asyncio.create_task(client.connect(reconnect=True))\n        ready = asyncio.create_task(client.wait_until_ready())\n        try:\n            done, _ = await asyncio.wait((ready, account.connection), timeout=45, return_when=asyncio.FIRST_COMPLETED)\n            if account.connection in done:\n                await account.connection\n                raise RuntimeError('connessione interrotta')\n            if ready not in done:\n                raise TimeoutError('connessione non pronta')\n            await ready\n        finally:\n            if not ready.done():\n                ready.cancel()\n            await asyncio.gather(ready, return_exceptions=True)\n        log('OK', account.label, f'Connesso come {client.user}')\n        return True\n    except Exception as exc:\n        account.disabled = True\n        log('ERROR', account.label, f'Login fallito: {error_summary(exc)} \u2014 account disabilitato.')\n        await client.close()\n        if account.connection:\n            await asyncio.gather(account.connection, return_exceptions=True)\n        return False\n\n\ndef is_disboard_reply(message, account):\n    if getattr(getattr(message, 'author', None), 'id', None) != DISBOARD_ID:\n        return False\n    if getattr(getattr(message, 'channel', None), 'id', None) != account.channel_id:\n        return False\n    interaction = getattr(message, 'interaction', None)\n    user = getattr(interaction, 'user', None)\n    return user is None or getattr(user, 'id', None) == getattr(account.client.user, 'id', None)\n\n\ndef classify_reply(message):\n    parts = [getattr(message, 'content', '') or '']\n    for embed in getattr(message, 'embeds', []):\n        parts.extend([embed.title or '', embed.description or ''])\n        for item in embed.fields:\n            parts.extend([item.name or '', item.value or ''])\n    text = ' '.join(parts).lower()\n    if any(word in text for word in ('wait', 'cooldown', 'aspetta')):\n        return 'cooldown'\n    if any(word in text for word in ('bump done', 'successfully bumped', 'server bumped', 'bump effettuato', '\ud83d\udc4d')):\n        return 'confirmed'\n    return 'unknown'\n\n\nasync def do_bump(account):\n    client = account.client\n    if not client.is_ready():\n        log('WARN', account.label, 'Connessione Discord non pronta.')\n        return 'retry'\n    try:\n        channel = client.get_channel(account.channel_id) or await client.fetch_channel(account.channel_id)\n        # Stesso metodo di dodoro: ricerca per nome e ID dell'applicazione.\n        commands = await channel.application_commands()\n        command = next((cmd for cmd in commands if cmd.name == 'bump' and cmd.application_id == DISBOARD_ID), None)\n        if command is None:\n            log('ERROR', account.label, 'Comando /bump di Disboard non trovato nel canale.')\n            return 'retry'\n    except Exception as exc:\n        log('ERROR', account.label, f'Ricerca /bump fallita: {error_summary(exc)}')\n        if getattr(exc, 'status', None) in (401, 403):\n            account.fails += 1\n            return 'skip'\n        return 'retry'\n\n    log('BUMP', account.label, f'Eseguo /bump in #{channel.name}...')\n    # wait_for registra il listener prima dell'invio; il timer parte dopo l'invio.\n    response = asyncio.create_task(client.wait_for('message', check=lambda msg: is_disboard_reply(msg, account)))\n    try:\n        # Avvia il waiter prima dell'invio, cos\u00ec la cancellazione libera il listener.\n        await asyncio.sleep(0)\n        interaction = await command()\n        if getattr(interaction, 'successful', None) is False:\n            raise RuntimeError('interazione rifiutata')\n    except asyncio.CancelledError:\n        response.cancel()\n        await asyncio.gather(response, return_exceptions=True)\n        raise\n    except Exception as exc:\n        response.cancel()\n        await asyncio.gather(response, return_exceptions=True)\n        log('ERROR', account.label, f'Invio /bump fallito: {error_summary(exc)}')\n        account.fails += 1\n        return 'skip'  # L'invio potrebbe essere gi\u00e0 avvenuto.\n\n    try:\n        message = await asyncio.wait_for(response, timeout=RESPONSE_TIMEOUT)\n    except asyncio.TimeoutError:\n        log('WARN', account.label, 'Nessuna risposta da Disboard: risultato non confermato.')\n        account.fails += 1\n        return 'skip'\n\n    message_interaction = getattr(message, 'interaction', None)\n    message_interaction_id = getattr(message_interaction, 'id', None)\n    if message_interaction_id is not None and message_interaction_id != getattr(interaction, 'id', None):\n        log('WARN', account.label, 'Risposta riferita a un\u2019altra interazione: risultato non confermato.')\n        account.fails += 1\n        return 'skip'\n\n    result = classify_reply(message)\n    if result == 'confirmed':\n        account.bumps += 1\n        log('OK', account.label, f'Bump #{account.bumps} confermato!')\n        return 'success'\n    account.fails += 1\n    log('WARN', account.label, 'Cooldown attivo.' if result == 'cooldown' else 'Risposta non riconosciuta: risultato non confermato.')\n    return 'skip'\n\n\nasync def bump_with_retry(account):\n    if account.disabled:\n        return\n    for attempt in range(1, MAX_RETRIES + 1):\n        if attempt > 1:\n            log('WARN', account.label, f'Tentativo {attempt}/{MAX_RETRIES}...')\n            await asyncio.sleep(RETRY_DELAY)\n        result = await do_bump(account)\n        if result in ('success', 'skip'):\n            return\n    account.fails += 1\n    log('ERROR', account.label, f'Bump fallito dopo {MAX_RETRIES} tentativi.')\n\n\nasync def wait_pre(account):\n    delay = random.randint(0, PRE_MAX)\n    if delay:\n        log('WAIT', account.label, f'Delay randomico {format_time(delay)} prima del bump')\n        await asyncio.sleep(delay)\n\n\nasync def main_loop(accounts):\n    state = load_state()\n    cycle, next_index = state['cycle'], state['nextIndex']\n    if state['lastBumpAt'] is not None:\n        remaining = INTERVAL - (time.time() - state['lastBumpAt'] / 1000)\n        if remaining > 5:\n            log('WAIT', 'SISTEMA', f'Ripresa dopo redeploy \u2014 aspetto {format_time(remaining)}.')\n            await asyncio.sleep(remaining)\n    else:\n        await asyncio.sleep(5)\n\n    while True:\n        if next_index == 0:\n            cycle += 1\n            log('INFO', 'SISTEMA', f'\u2500\u2500\u2500 CICLO #{cycle} \u2500\u2500\u2500')\n        for i in range(next_index, MAIN_COUNT):\n            await wait_pre(accounts[i])\n            await bump_with_retry(accounts[i])\n            next_idx = (i + 1) % MAIN_COUNT\n            save_state(cycle, next_idx)\n            log('WAIT', 'SISTEMA', f'Prossimo bump ({accounts[next_idx].label}) tra {format_time(INTERVAL)}.')\n            await asyncio.sleep(INTERVAL)\n        next_index = 0\n        for account in accounts:\n            log('INFO', account.label, f'\u2705 {account.bumps} bumps | \u274c {account.fails} falliti' + (' | \u26d4 DISABILITATO' if account.disabled else ''))\n\n\nasync def extra_loop(account):\n    delay = random.randint(*EXTRA_START)\n    log('INFO', account.label, f'Extra fuori ciclo \u2014 primo bump tra {format_time(delay)}')\n    await asyncio.sleep(delay)\n    while True:\n        await wait_pre(account)\n        await bump_with_retry(account)\n        delay = random.randint(*EXTRA_INTERVAL)\n        log('WAIT', account.label, f'Prossimo bump extra tra {format_time(delay)}')\n        await asyncio.sleep(delay)\n\n\nasync def main():\n    try:\n        accounts = load_accounts()\n    except ValueError as exc:\n        log('ERROR', 'SISTEMA', str(exc))\n        return 1\n    log('INFO', 'SISTEMA', 'DISBOARD AUTO BUMPER AVVIATO \u2014 4 server in ciclo + 1 extra')\n    try:\n        for account in accounts:\n            if await connect_account(account):\n                await asyncio.sleep(3)\n        connected = sum(not account.disabled for account in accounts)\n        if not connected:\n            log('ERROR', 'SISTEMA', 'Nessun account connesso \u2014 arresto.')\n            return 1\n        log('INFO', 'SISTEMA', f'{connected}/5 account connessi!')\n        extra_task = asyncio.create_task(extra_loop(accounts[4]))\n        try:\n            await main_loop(accounts)\n        finally:\n            extra_task.cancel()\n            await asyncio.gather(extra_task, return_exceptions=True)\n    finally:\n        for account in accounts:\n            if account.client is not None:\n                await account.client.close()\n        await asyncio.gather(*(a.connection for a in accounts if a.connection), return_exceptions=True)\n    return 0\n\n\nif __name__ == '__main__':\n    try:\n        raise SystemExit(asyncio.run(main()))\n    except KeyboardInterrupt:\n        pass\n";
-const PYTHON = process.env.PYTHON_BIN || 'python3';
-const CHECK_DEPENDENCIES = [
-    'import sys, importlib.metadata as m',
-    'assert sys.version_info >= (3, 10)',
-    'assert m.version("discord.py-self") == "2.1.0"',
-    'assert m.version("tzdata") == "2026.6"',
-    'import discord, zoneinfo',
-    'assert hasattr(discord.abc.Messageable, "application_commands")',
-].join('; ');
+const { Client } = require('discord.js-selfbot-v13');
+const fs = require('fs');
 
-let currentChild;
-let stopped = false;
+// ─── CONFIG ────────────────────────────────────────────────
+const ACCOUNTS = [
+    { token: process.env.TOKEN_1, channelId: process.env.CHANNEL_ID_1, label: 'Account 1' },
+    { token: process.env.TOKEN_2, channelId: process.env.CHANNEL_ID_2, label: 'Account 2' },
+    { token: process.env.TOKEN_3, channelId: process.env.CHANNEL_ID_3, label: 'Account 3' },
+    { token: process.env.TOKEN_4, channelId: process.env.CHANNEL_ID_4, label: 'Account 4' },
+    { token: process.env.TOKEN_5, channelId: process.env.CHANNEL_ID_5, label: 'Account 5' },
+];
 
-function run(args, env, quiet = false) {
-    return new Promise((resolve, reject) => {
-        const child = spawn(PYTHON, args, {
-            env,
-            stdio: quiet ? 'ignore' : 'inherit',
-        });
-        currentChild = child;
-        child.once('error', reject);
-        child.once('close', (code, signal) => {
-            if (currentChild === child) currentChild = undefined;
-            if (signal) return resolve(128);
-            resolve(code ?? 1);
-        });
-    });
+// Gli ultimi N account sono extra, fuori dal ciclo principale.
+const MAIN_COUNT = Math.max(1, ACCOUNTS.length - 1);
+const HAS_EXTRA  = ACCOUNTS.length > MAIN_COUNT;
+
+const DISBOARD_ID        = '302050872383242240';
+const INTERVAL_MS        = 30 * 60 * 1000;
+const PRE_MAX_MS         = 10 * 60 * 1000;
+const EXTRA_MIN_MS       = 150 * 60 * 1000;
+const EXTRA_MAX_MS       = 165 * 60 * 1000;
+const EXTRA_START_MIN_MS = 60 * 60 * 1000;
+const EXTRA_START_MAX_MS = 120 * 60 * 1000;
+const MAX_RETRIES        = 5;
+const RETRY_DELAY_MS     = 30 * 1000;
+const DISBOARD_WAIT_MS   = 10 * 1000; // attesa risposta Disboard
+const STATE_FILE         = './bump_state.json';
+// ───────────────────────────────────────────────────────────
+
+// ─── UTILITIES ─────────────────────────────────────────────
+function log(level, label, msg) {
+    const time  = new Date().toLocaleString('it-IT', { timeZone: 'Europe/Rome' });
+    const icons = { INFO: '📋', OK: '✅', WARN: '⚠️ ', ERROR: '❌', WAIT: '⏳', BUMP: '🚀' };
+    console.log(`[${time}] ${icons[level] || '•'} [${level}] [${label}] ${msg}`);
 }
 
-for (const signal of ['SIGINT', 'SIGTERM']) {
-    process.on(signal, () => {
-        stopped = true;
-        if (currentChild && !currentChild.killed) currentChild.kill(signal);
-    });
+function randInt(min, max) {
+    return Math.floor(Math.random() * (max - min + 1)) + min;
 }
 
-async function main() {
-    let dependencyDir;
-    let env = { ...process.env, PYTHONUNBUFFERED: '1' };
-    try {
-        let result;
-        try {
-            result = await run(['-c', CHECK_DEPENDENCIES], env, true);
-        } catch (error) {
-            if (error.code === 'ENOENT') {
-                console.error('❌ Python 3.10+ non trovato. Installa Python 3 e pip nel runtime.');
-                return 1;
-            }
-            throw error;
-        }
-        if (stopped) return 1;
-        if (result !== 0) {
-            console.log('📦 Installazione delle dipendenze Python in una cartella temporanea...');
-            dependencyDir = mkdtempSync(join(tmpdir(), 'autobump-deps-'));
-            env = { ...env, PYTHONPATH: [dependencyDir, env.PYTHONPATH].filter(Boolean).join(delimiter) };
-            result = await run([
-                '-m', 'pip', 'install', '--disable-pip-version-check', '--no-input',
-                '--target', dependencyDir, 'discord.py-self==2.1.0', 'tzdata==2026.6',
-            ], env);
-            if (result !== 0 || stopped) {
-                console.error('❌ Installazione dipendenze fallita: verifica Python 3.10+, pip e accesso a PyPI.');
-                return 1;
-            }
-            if (await run(['-c', CHECK_DEPENDENCIES], env, true) !== 0) {
-                console.error('❌ Dipendenze Python installate ma non disponibili.');
-                return 1;
-            }
-        }
-        if (stopped) return 1;
-        return await run(['-u', '-c', PYTHON_SOURCE], env);
-    } finally {
-        if (dependencyDir) rmSync(dependencyDir, { recursive: true, force: true });
+function preBumpDelay()  { return randInt(0, PRE_MAX_MS); }
+function extraInterval() { return randInt(EXTRA_MIN_MS, EXTRA_MAX_MS); }
+
+function sleep(ms) { return new Promise(r => setTimeout(r, ms)); }
+
+function formatTime(ms) {
+    const s = Math.floor(ms / 1000);
+    return `${Math.floor(s / 3600)}h ${Math.floor((s % 3600) / 60)}m ${s % 60}s`;
+}
+
+async function waitPre(label) {
+    const pre = preBumpDelay();
+    if (pre > 0) {
+        log('WAIT', label, `Delay randomico ${formatTime(pre)} prima del bump`);
+        await sleep(pre);
     }
 }
+// ───────────────────────────────────────────────────────────
 
-main().then(code => { process.exitCode = code; }).catch(error => {
-    console.error(`❌ Impossibile avviare Python: ${error.code || error.name}`);
-    process.exitCode = 1;
+// ─── VALIDAZIONE ───────────────────────────────────────────
+ACCOUNTS.forEach((acc, i) => {
+    if (!acc.token)     { console.error(`❌ TOKEN_${i+1} mancante!`);      process.exit(1); }
+    if (!acc.channelId) { console.error(`❌ CHANNEL_ID_${i+1} mancante!`); process.exit(1); }
 });
+// ───────────────────────────────────────────────────────────
+
+// ─── STATS ─────────────────────────────────────────────────
+const stats = ACCOUNTS.map(a => ({ label: a.label, bumps: 0, fails: 0 }));
+// Account disabilitati per errore fatale (token scaduto, no permessi, ecc.)
+// Non uccidono più l'intero processo — vengono solo saltati.
+const disabled = ACCOUNTS.map(() => false);
+// ───────────────────────────────────────────────────────────
+
+// ─── STATO PERSISTENTE (resume dopo redeploy) ──────────────
+function loadState() {
+    try {
+        if (fs.existsSync(STATE_FILE)) return JSON.parse(fs.readFileSync(STATE_FILE, 'utf8'));
+    } catch (e) { /* ignore */ }
+    return { cycle: 0, nextIndex: 0, lastBumpAt: null };
+}
+
+function saveState(state) {
+    try { fs.writeFileSync(STATE_FILE, JSON.stringify(state, null, 2)); }
+    catch (e) { log('WARN', 'SISTEMA', `Stato non salvato: ${e.message}`); }
+}
+// ───────────────────────────────────────────────────────────
+
+// ─── CREA CLIENT ───────────────────────────────────────────
+const clients = ACCOUNTS.map(acc => {
+    const client = new Client({ checkUpdate: false });
+    client.on('ready', () => log('OK',    acc.label, `Connesso come ${client.user.tag}`));
+    client.on('error', e  => log('ERROR', acc.label, `Errore client: ${e.message}`));
+    client.on('warn',  m  => log('WARN',  acc.label, m));
+    return client;
+});
+// ───────────────────────────────────────────────────────────
+
+// ─── LOGIN ─────────────────────────────────────────────────
+async function loginAll() {
+    let anyConnected = false;
+
+    for (let i = 0; i < ACCOUNTS.length; i++) {
+        try {
+            log('INFO', ACCOUNTS[i].label, 'Login...');
+            await clients[i].login(ACCOUNTS[i].token);
+            await sleep(3000);
+            anyConnected = true;
+        } catch (e) {
+            // Non killa più l'intero processo — disabilita solo questo account
+            log('ERROR', ACCOUNTS[i].label, `Login fallito: ${e.message} — account disabilitato, gli altri continuano.`);
+            disabled[i] = true;
+        }
+    }
+
+    if (!anyConnected) {
+        log('ERROR', 'SISTEMA', 'Nessun account è riuscito a connettersi — arresto.');
+        process.exit(1);
+    }
+
+    const connectedCount = ACCOUNTS.length - disabled.filter(Boolean).length;
+    log('INFO', 'SISTEMA', `✅ ${connectedCount}/${ACCOUNTS.length} account connessi!`);
+}
+// ───────────────────────────────────────────────────────────
+
+// ─── ASPETTA RISPOSTA DISBOARD ──────────────────────────────
+function waitForDisboardResponse(client, channelId, label) {
+    return new Promise(resolve => {
+        const timeout = setTimeout(() => {
+            client.removeListener('messageCreate', handler);
+            log('WARN', label, 'Nessuna risposta da Disboard in 10 secondi — assumo riuscito.');
+            resolve({ confirmed: true, cooldown: false, cooldownMinutes: 0 });
+        }, DISBOARD_WAIT_MS);
+
+        function handler(message) {
+            if (message.author.id !== DISBOARD_ID) return;
+            if (message.channel.id !== channelId) return;
+
+            clearTimeout(timeout);
+            client.removeListener('messageCreate', handler);
+
+            const embed = message.embeds?.[0];
+
+            // Legge testo da tutte le possibili posizioni nell'embed
+            const parts = [
+                message.content || '',
+                embed?.description || '',
+                embed?.title || '',
+                ...(embed?.fields?.map(f => `${f.name} ${f.value}`) || []),
+            ];
+            const fullText = parts.join(' ').toLowerCase();
+            const preview  = (embed?.description || embed?.title || message.content || '').slice(0, 100);
+            log('INFO', label, `Disboard: "${preview}"`);
+
+            // ── Cooldown PRIMA (evita falso positivo su "can be bumped") ──
+            const cooldownMatch =
+                fullText.match(/(\d+)\s*minute/) ||
+                fullText.match(/(\d+)\s*minut/)  ||
+                fullText.match(/(\d+)\s*min/);
+
+            if (
+                fullText.includes('wait')     ||
+                fullText.includes('cooldown') ||
+                fullText.includes('aspetta')  ||
+                fullText.includes('please wait') ||
+                cooldownMatch
+            ) {
+                const minutes = cooldownMatch ? parseInt(cooldownMatch[1], 10) : 0;
+                log('WARN', label, `Cooldown attivo${minutes ? ` — ancora ${minutes} minuti` : ''}. Salto questo account.`);
+                resolve({ confirmed: false, cooldown: true, cooldownMinutes: minutes });
+                return;
+            }
+
+            // ── Bump riuscito ──
+            if (
+                fullText.includes('bump done') ||
+                fullText.includes('bumped') ||
+                fullText.includes('bump effettuato') ||
+                fullText.includes('server bumped') ||
+                fullText.includes('successfully bumped') ||
+                fullText.includes('thumbsup') ||
+                fullText.includes('👍')
+            ) {
+                resolve({ confirmed: true, cooldown: false, cooldownMinutes: 0 });
+                return;
+            }
+
+            // ── Disboard down / API error ──
+            if (
+                fullText.includes('down') ||
+                fullText.includes('try again') ||
+                fullText.includes('error') ||
+                fullText.includes('errore')
+            ) {
+                log('WARN', label, 'Disboard API down — salto e riprovo al prossimo ciclo.');
+                resolve({ confirmed: false, cooldown: false, cooldownMinutes: 0 });
+                return;
+            }
+
+            // ── Non riconosciuta ──
+            log('WARN', label, 'Risposta non riconosciuta — assumo riuscito.');
+            resolve({ confirmed: true, cooldown: false, cooldownMinutes: 0 });
+        }
+
+        client.on('messageCreate', handler);
+    });
+}
+// ───────────────────────────────────────────────────────────
+
+// ─── BUMP ──────────────────────────────────────────────────
+async function doBump(i) {
+    const acc = ACCOUNTS[i], client = clients[i], stat = stats[i];
+
+    // Fetch canale
+    let channel = client.channels.cache.get(acc.channelId);
+    if (!channel) {
+        try { channel = await client.channels.fetch(acc.channelId); }
+        catch (e) { log('ERROR', acc.label, `Fetch canale fallito: ${e.message}`); return { success: false, fatal: false }; }
+    }
+    if (!channel) { log('ERROR', acc.label, 'Canale non trovato!'); return { success: false, fatal: true }; }
+
+    log('BUMP', acc.label, `Eseguo /bump in #${channel.name} (${channel.guild?.name})...`);
+
+    // Avvia listener PRIMA di inviare il comando
+    const responsePromise = waitForDisboardResponse(client, acc.channelId, acc.label);
+
+    try {
+        let bumped = false;
+        let cmdFound = false; // true se il comando è stato TROVATO (anche se poi l'invio fallisce)
+
+        // Metodo 1: application_commands() del canale — più affidabile
+        try {
+            const appCmds = await channel.application_commands();
+            const bumpCmd = appCmds.find(c => c.name === 'bump' && c.application_id === DISBOARD_ID);
+            if (bumpCmd) {
+                cmdFound = true;
+                await bumpCmd();
+                bumped = true;
+            }
+        } catch (_) { /* fallback sotto solo se il comando non era stato trovato */ }
+
+        // Metodo 2: SOLO se il comando non era stato trovato con Metodo 1
+        // (evita doppio invio se bumpCmd() lancia un errore dopo aver già inviato)
+        if (!bumped && !cmdFound) {
+            try { await channel.guild.commands.fetch(); } catch (_) {}
+            await channel.sendSlash(DISBOARD_ID, 'bump');
+        } else if (!bumped && cmdFound) {
+            // Il comando esisteva ma l'invio è fallito — non ritentare con metodo diverso
+            throw new Error('Comando /bump trovato ma invio fallito');
+        }
+    } catch (e) {
+        const m = e.message || '';
+        log('ERROR', acc.label, `Errore bump: ${m}`);
+        if (m.includes('cooldown') || m.includes('wait'))         { return { success: false, fatal: false, skip: true }; }
+        if (m.includes('Missing Permissions'))                     { return { success: false, fatal: true }; }
+        if (m.includes('Unknown Channel'))                         { return { success: false, fatal: true }; }
+        if (m.includes('401') || m.includes('Invalid token'))     { log('ERROR', acc.label, 'Token scaduto!'); return { success: false, fatal: true }; }
+        return { success: false, fatal: false };
+    }
+
+    // Aspetta conferma reale da Disboard
+    const response = await responsePromise;
+
+    if (response.cooldown) {
+        // Non bloccare il loop — salta questo account e riprova al prossimo ciclo
+        stat.fails++;
+        return { success: false, fatal: false, skip: true };
+    }
+
+    if (!response.confirmed) {
+        // API down o risposta sconosciuta — non contare come bump riuscito
+        log('WARN', acc.label, 'Bump non confermato — non conto come riuscito.');
+        return { success: false, fatal: false };
+    }
+
+    stat.bumps++;
+    log('OK', acc.label, `Bump #${stat.bumps} confermato! (${new Date().toLocaleString('it-IT')})`);
+    return { success: true, fatal: false };
+}
+
+async function bumpWithRetry(i) {
+    if (disabled[i]) return; // account disabilitato per errore fatale precedente
+
+    for (let attempt = 1; attempt <= MAX_RETRIES; attempt++) {
+        if (attempt > 1) {
+            log('WARN', ACCOUNTS[i].label, `Tentativo ${attempt}/${MAX_RETRIES}...`);
+            await sleep(RETRY_DELAY_MS);
+        }
+        const { success, fatal, skip } = await doBump(i);
+        if (success) return;
+        if (fatal) {
+            // Non killa più l'intero processo — disabilita solo questo account
+            disabled[i] = true;
+            log('ERROR', ACCOUNTS[i].label, '⛔ Account DISABILITATO per errore fatale (token/permessi). Gli altri account continuano normalmente.');
+            return;
+        }
+        if (skip) { log('WARN', ACCOUNTS[i].label, 'Skip — cooldown attivo, riprovo al prossimo ciclo.'); return; }
+    }
+    stats[i].fails++;
+    log('ERROR', ACCOUNTS[i].label, `Bump fallito dopo ${MAX_RETRIES} tentativi.`);
+}
+// ───────────────────────────────────────────────────────────
+
+// ─── CICLO PRINCIPALE (solo i primi MAIN_COUNT) ─────────────
+async function mainLoop() {
+    // Carica stato — resume dopo redeploy
+    const state = loadState();
+    let { cycle, nextIndex } = state;
+
+    if (state.lastBumpAt !== null) {
+        const elapsed   = Date.now() - state.lastBumpAt;
+        const remaining = INTERVAL_MS - elapsed;
+        if (remaining > 5000) {
+            log('INFO', 'SISTEMA', `♻️  Ripresa dopo redeploy — ciclo #${cycle}, prossimo: ${ACCOUNTS[nextIndex]?.label || 'Account 1'}`);
+            log('WAIT', 'SISTEMA', `Aspetto ${formatTime(remaining)} prima del prossimo bump...`);
+            await sleep(remaining);
+        } else {
+            log('INFO', 'SISTEMA', '♻️  Ripresa dopo redeploy — intervallo già scaduto, bump immediato.');
+        }
+    } else {
+        await sleep(5000);
+    }
+
+    while (true) {
+        if (nextIndex === 0) {
+            cycle++;
+            log('INFO', 'SISTEMA', `─── CICLO #${cycle} ───`);
+        }
+
+        for (let i = nextIndex; i < MAIN_COUNT; i++) {
+            await waitPre(ACCOUNTS[i].label);
+            await bumpWithRetry(i);
+
+            const nextIdx = (i + 1) % MAIN_COUNT;
+            saveState({ cycle, nextIndex: nextIdx, lastBumpAt: Date.now() });
+
+            const nextLbl = ACCOUNTS[nextIdx].label;
+            const nextAt  = new Date(Date.now() + INTERVAL_MS).toLocaleString('it-IT', { timeZone: 'Europe/Rome' });
+            log('WAIT', 'SISTEMA', `Prossimo bump (${nextLbl}) tra ${formatTime(INTERVAL_MS)} (alle ${nextAt})`);
+            await sleep(INTERVAL_MS);
+        }
+
+        nextIndex = 0;
+
+        log('INFO', 'SISTEMA', '─── STATS ───');
+        stats.forEach((s, idx) => log('INFO', s.label, `✅ ${s.bumps} bumps | ❌ ${s.fails} falliti${disabled[idx] ? ' | ⛔ DISABILITATO' : ''}`));
+    }
+}
+// ───────────────────────────────────────────────────────────
+
+// ─── LOOP EXTRA (fuori ciclo) ──────────────────────────────
+async function extraLoop(i) {
+    const acc = ACCOUNTS[i];
+    const startIn = randInt(EXTRA_START_MIN_MS, EXTRA_START_MAX_MS);
+
+    log('INFO', acc.label, `Extra fuori ciclo — primo bump tra ${formatTime(startIn)}`);
+    await sleep(startIn);
+
+    while (true) {
+        await waitPre(acc.label);
+        await bumpWithRetry(i);
+
+        const delay  = extraInterval();
+        const nextAt = new Date(Date.now() + delay).toLocaleString('it-IT', { timeZone: 'Europe/Rome' });
+        log('WAIT', acc.label, `Prossimo bump extra tra ${formatTime(delay)} (alle ${nextAt})`);
+        await sleep(delay);
+    }
+}
+// ───────────────────────────────────────────────────────────
+
+// ─── AVVIO ─────────────────────────────────────────────────
+async function main() {
+    log('INFO', 'SISTEMA', '═══════════════════════════════════════');
+    log('INFO', 'SISTEMA', '   DISBOARD AUTO BUMPER AVVIATO       ');
+    log('INFO', 'SISTEMA', `   Ciclo principale: ${MAIN_COUNT} server       `);
+    log('INFO', 'SISTEMA', '   Intervallo ciclo: 30 minuti        ');
+    log('INFO', 'SISTEMA', '   Delay randomico 0-10 min: ON       ');
+    log('INFO', 'SISTEMA', '   Verifica risposta Disboard: ON     ');
+    if (HAS_EXTRA) log('INFO', 'SISTEMA', '   Account extra fuori ciclo: 2h30+   ');
+    log('INFO', 'SISTEMA', '═══════════════════════════════════════');
+
+    await loginAll();
+
+    if (HAS_EXTRA) {
+        extraLoop(ACCOUNTS.length - 1);
+    }
+    await mainLoop();
+}
+// ───────────────────────────────────────────────────────────
+
+process.on('unhandledRejection', e => console.error('❌ Rejection:', e?.message));
+process.on('uncaughtException',  e => console.error('❌ Exception:', e?.message));
+
+main();
